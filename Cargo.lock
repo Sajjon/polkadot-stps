@@ -5604,6 +5604,7 @@ dependencies = [
  "log",
  "pallet-balances",
  "parity-scale-codec",
+ "serde",
  "sp-core 31.0.0",
  "sp-runtime",
  "subxt 0.41.0",

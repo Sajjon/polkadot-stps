@@ -1,4 +1,4 @@
-use axum::{extract::State, http::StatusCode, routing::get, Router};
+use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
 use clap::Parser;
 use codec::Decode;
 use futures::TryStreamExt;
@@ -15,6 +15,7 @@ use std::{
 	u128,
 };
 
+use serde::Serialize;
 use sp_core::{sr25519::Pair as SrPair, Pair};
 use subxt::{
 	blocks::BlockRef,
@@ -41,21 +42,57 @@ const SMALL_TOKEN_AMOUNT: Value =
 const BIG_TOKEN_AMOUNT: Value =
 	Value { value: ValueDef::Primitive(Primitive::U128(u128::MAX)), context: () };
 
-async fn health_handler(State(api): State<Arc<OnlineClient<PolkadotConfig>>>) -> StatusCode {
-	match api.backend().latest_finalized_block_ref().await {
-		Ok(_) => StatusCode::OK,
-		Err(err) => {
-			log::warn!("Health check failed: {}", err);
-			StatusCode::SERVICE_UNAVAILABLE
+/// If no transaction has been sent in this many seconds, consider the sender unhealthy.
+const HEALTHCHECK_TIMEOUT_SECS: u64 = 30;
+
+#[derive(Serialize)]
+struct HealthResponse {
+	healthy: bool,
+	last_sent_seconds_ago: Option<u64>,
+}
+
+async fn health_handler(State(stats): State<Arc<RwLock<SendTxStats>>>) -> impl IntoResponse {
+	let stats_guard = stats.read().await;
+	let last_sent_elapsed = stats_guard.last_sent.map(|instant| instant.elapsed().as_secs());
+	match last_sent_elapsed {
+		Some(elapsed) if elapsed < HEALTHCHECK_TIMEOUT_SECS => (
+			StatusCode::OK,
+			Json(HealthResponse {
+				healthy: true,
+				last_sent_seconds_ago: Some(elapsed),
+			}),
+		),
+		Some(elapsed) => {
+			log::warn!(
+				"Health check failed: Last transaction sent {} seconds ago",
+				elapsed
+			);
+			(
+				StatusCode::SERVICE_UNAVAILABLE,
+				Json(HealthResponse {
+					healthy: false,
+					last_sent_seconds_ago: Some(elapsed),
+				}),
+			)
+		},
+		None => {
+			log::warn!("Health check failed: No transactions sent");
+			(
+				StatusCode::SERVICE_UNAVAILABLE,
+				Json(HealthResponse {
+					healthy: false,
+					last_sent_seconds_ago: None,
+				}),
+			)
 		},
 	}
 }
 
-fn spawn_healthcheck_server<F, Fut>(port: u16, create_api: F)
-where
-	F: FnOnce() -> Fut + Send + 'static,
-	Fut: std::future::Future<Output = OnlineClient<PolkadotConfig>> + 'static,
-{
+pub struct SendTxStats {
+	pub last_sent: Option<Instant>,
+}
+
+fn spawn_healthcheck_server(port: u16, stats: Arc<RwLock<SendTxStats>>) {
 	let addr = SocketAddr::from(([0, 0, 0, 0], port));
 
 	std::thread::spawn(move || {
@@ -63,11 +100,8 @@ where
 			.enable_all()
 			.build()
 			.expect("failed to build healthcheck runtime");
-		let api_future = create_api();
-
 		runtime.block_on(async move {
-			let api = Arc::new(api_future.await);
-			let app = Router::new().route("/health", get(health_handler)).with_state(api);
+			let app = Router::new().route("/health", get(health_handler)).with_state(stats);
 
 			log::info!("Health endpoint listening on {}", addr);
 
@@ -191,8 +225,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 		OnlineClient::from_backend(backend).await.unwrap()
 	}
 
-	let health_node_url = args.node_url.clone();
-	spawn_healthcheck_server(args.health_port, move || create_api(health_node_url.clone()));
+	let stats = Arc::new(RwLock::new(SendTxStats { last_sent: None }));
+
+	spawn_healthcheck_server(args.health_port, stats.clone());
 
 	if args.seed {
 		log::info!("Seeding accounts");
@@ -299,6 +334,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 						let api = api.clone();
 						let nrecv = if args.batch > 1 { args.batch } else { 1 };
 						let receiver_accounts = receiver_accounts.clone();
+						let stats = stats.clone();
 
 						let task = async move {
 							// Slowly ramp up 10ms slots.
@@ -361,7 +397,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 									.sign(&signer);
 
 								match tx.submit_and_watch().await {
-									Ok(_watch) => {},
+									Ok(_watch) => {
+										let mut stats_write_guard = stats.write().await;
+										stats_write_guard.last_sent = Some(Instant::now());
+									},
 									Err(err) => {
 										log::error!("{:?}", err);
 										let block_ref: BlockRef<subxt::utils::H256> = BlockRef::from_hash(best_block.read().await.0.hash());
